@@ -1,0 +1,441 @@
+import 'dart:async';
+
+import 'package:Attendance/service/attendance_service.dart';
+import 'package:Attendance/service/employee_service.dart';
+import 'package:Attendance/service/settings.dart';
+import 'package:Attendance/model/user.dart';
+import 'package:Attendance/pages/skeleton/ledger_skeleton.dart';
+import 'package:Attendance/theme/appTheme.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:intl/intl.dart';
+import 'package:shimmer/shimmer.dart';
+
+class DigitalLedgerScreen extends StatefulWidget {
+  const DigitalLedgerScreen({super.key});
+
+  @override
+  State<DigitalLedgerScreen> createState() => _DigitalLedgerScreenState();
+}
+
+class _DigitalLedgerScreenState extends State<DigitalLedgerScreen> {
+  final TextEditingController _searchController = TextEditingController();
+
+  // Data
+  List<User> _users = [];
+  List<dynamic> _allAttendance = [];
+  List<Map<String, dynamic>> _todayRecords = [];
+  List<Map<String, dynamic>> _filteredRecords = [];
+
+  bool _isLoading = true;
+  String? _errorMessage;
+  DateTime? _serverTime;
+
+  Timer? _refreshTimer;
+  Timer? _serverTimeTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _searchController.addListener(_filterRecords);
+    _loadData();
+
+    // Auto‑refresh every minute to keep "today" accurate
+    _refreshTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (mounted) _loadData(showLoading: false);
+    });
+    _serverTimeTimer = Timer.periodic(const Duration(minutes: 1), (_) {
+      _fetchServerTime();
+    });
+  }
+
+  @override
+  void dispose() {
+    _refreshTimer?.cancel();
+    _serverTimeTimer?.cancel();
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _fetchServerTime() async {
+    try {
+      final serverTimeUtc = await SettingsService.getServerTime();
+      if (mounted) {
+        setState(() => _serverTime = serverTimeUtc);
+      }
+    } catch (e) {
+      debugPrint('Failed to fetch server time: $e');
+    }
+  }
+
+  Future<void> _loadData({bool showLoading = true}) async {
+    if (showLoading) setState(() => _isLoading = true);
+
+    try {
+      final results = await Future.wait([
+        EmployeeService.fetchAllUsers(),
+        AttendanceService.getAllEmpAttendance(),
+        _fetchServerTime(),
+      ]);
+
+      final users = results[0] as List<User>;
+      final attendance = results[1] as List<dynamic>;
+
+      if (mounted) {
+        setState(() {
+          _users = users;
+          _allAttendance = attendance;
+          _isLoading = false;
+          _errorMessage = null;
+        });
+        _buildTodayRecords();
+      }
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _errorMessage = e.toString();
+          _isLoading = false;
+        });
+      }
+    }
+  }
+
+  void _buildTodayRecords() {
+    if (_users.isEmpty || _allAttendance.isEmpty) {
+      setState(() {
+        _todayRecords = [];
+        _filteredRecords = [];
+      });
+      return;
+    }
+
+    // Determine "today" in UTC based on server time
+    final now = _serverTime ?? DateTime.now().toUtc();
+    final today = DateTime.utc(now.year, now.month, now.day);
+
+    // Build a map of employeeId → User for quick lookup
+    final userMap = {for (var u in _users) u.id: u};
+
+    final List<Map<String, dynamic>> records = [];
+
+    for (var att in _allAttendance) {
+      final checkInUtc = DateTime.parse(att['checkInTime']);
+      // Only include records from today
+      if (!(checkInUtc.year == today.year &&
+          checkInUtc.month == today.month &&
+          checkInUtc.day == today.day)) {
+        continue;
+      }
+
+      final employeeId = att['employeeId'];
+      final user = userMap[employeeId];
+      if (user == null) continue; // Should not happen
+
+      final checkOutUtc = att['checkOutTime'] != null
+          ? DateTime.parse(att['checkOutTime'])
+          : null;
+
+      // Convert to local time for display
+      final checkInLocal = checkInUtc.toLocal();
+      final checkOutLocal = checkOutUtc?.toLocal();
+
+      final hours = att['workingHours'] != null
+          ? (att['workingHours'] as num).toDouble()
+          : _calculateWorkingHours(checkInUtc, checkOutUtc ?? now);
+
+      final isCheckedOut = att['checkOutTime'] != null;
+      final isLate = att['isLate'] == true;
+
+      // Determine icon and color
+      IconData statusIcon;
+      Color statusColor;
+      if (isCheckedOut) {
+        statusIcon = Icons.dark_mode_outlined;
+        statusColor = AppColors.greyText;
+      } else if (isLate) {
+        statusIcon = Icons.access_time;
+        statusColor = AppColors.redLate;
+      } else {
+        statusIcon = Icons.wb_sunny_outlined;
+        statusColor = Colors.orange;
+      }
+
+      records.add({
+        'name': user.fullName,
+        'date': DateFormat('MMM d').format(checkInLocal),
+        'inTime': DateFormat('h:mm a').format(checkInLocal),
+        'outTime': isCheckedOut
+            ? DateFormat('h:mm a').format(checkOutLocal!)
+            : '--',
+        'hrs': hours.toStringAsFixed(1),
+        'icon': statusIcon,
+        'color': statusColor,
+        'isLate': isLate,
+        'isCheckedOut': isCheckedOut,
+      });
+    }
+
+    // Sort by check‑in time (most recent first)
+    records.sort((a, b) => b['inTime'].compareTo(a['inTime']));
+
+    setState(() {
+      _todayRecords = records;
+      _filterRecords(); // Apply current search filter
+    });
+  }
+
+  double _calculateWorkingHours(DateTime start, DateTime end) {
+    final diff = end.difference(start);
+    return diff.inMinutes / 60.0;
+  }
+
+  void _filterRecords() {
+    final query = _searchController.text.toLowerCase();
+    setState(() {
+      if (query.isEmpty) {
+        _filteredRecords = List.from(_todayRecords);
+      } else {
+        _filteredRecords = _todayRecords.where((record) {
+          return record['name'].toLowerCase().contains(query);
+        }).toList();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_isLoading) {
+      return Shimmer.fromColors(
+        baseColor: Colors.grey.shade300,
+        highlightColor: Colors.grey.shade100,
+        child: DigitalLedgerSkeleton(), // ← extract non‑Scaffold part
+      );
+    }
+
+    if (_errorMessage != null) {
+      return Center(
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.error_outline, color: Colors.red, size: 40),
+            const SizedBox(height: 16),
+            Text('Something went wrong', style: AppTextStyles.bodyBold),
+            TextButton(
+              onPressed: () => _loadData(),
+              child: const Text('Retry'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('Live', style: AppTextStyles.label),
+              const Text('Digital Ledger', style: AppTextStyles.heading1),
+              const SizedBox(height: 16),
+              // Search Bar
+              TextField(
+                controller: _searchController,
+                decoration: InputDecoration(
+                  hintText: 'Search employee...',
+                  prefixIcon: const Icon(
+                    Icons.search,
+                    color: AppColors.greyText,
+                  ),
+                  filled: true,
+                  fillColor: AppColors.cardWhite,
+                  border: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide(
+                      color: Colors.black.withOpacity(0.12),
+                    ),
+                  ),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    borderSide: BorderSide(
+                      color: Colors.black.withOpacity(0.2),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              // Legend
+              Row(
+                children: [
+                  _buildStatusChip(
+                    Icons.wb_sunny_outlined,
+                    'Checked In',
+                    Colors.orange,
+                  ),
+                  const SizedBox(width: 12),
+                  _buildStatusChip(
+                    Icons.dark_mode_outlined,
+                    'Checked Out',
+                    AppColors.greyText,
+                  ),
+                  const SizedBox(width: 12),
+                  _buildStatusChip(
+                    Icons.access_time,
+                    'Late',
+                    AppColors.redLate,
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              // Today's summary
+              Text(
+                'Today · ${_todayRecords.length} records',
+                style: AppTextStyles.bodyRegular.copyWith(
+                  color: AppColors.greyText,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 16),
+        // Employee List
+        Expanded(
+          child: _filteredRecords.isEmpty
+              ? Center(
+                  child: Text(
+                    _searchController.text.isEmpty
+                        ? 'No activity today'
+                        : 'No matching employees',
+                    style: AppTextStyles.bodyRegular,
+                  ),
+                )
+              : ListView(
+                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                  children: _filteredRecords.map((record) {
+                    return _buildAttendanceCard(
+                      record['name'],
+                      record['date'],
+                      record['inTime'],
+                      record['outTime'],
+                      record['hrs'],
+                      record['icon'],
+                      record['color'],
+                      isLate: record['isLate'],
+                    );
+                  }).toList(),
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStatusChip(IconData icon, String label, Color color) {
+    return Row(
+      children: [
+        Icon(icon, size: 14, color: color),
+        const SizedBox(width: 4),
+        Text(label, style: AppTextStyles.label.copyWith(fontSize: 11)),
+      ],
+    );
+  }
+
+  Widget _buildAttendanceCard(
+    String name,
+    String date,
+    String inTime,
+    String outTime,
+    String hrs,
+    IconData statusIcon,
+    Color statusColor, {
+    bool isLate = false,
+  }) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.cardWhite,
+        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: Colors.black.withOpacity(0.03)),
+      ),
+      child: Column(
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 5),
+                child: CircleAvatar(
+                  backgroundColor: AppColors.background,
+                  child: Text(
+                    name.isNotEmpty ? name[0] : '?',
+                    style: AppTextStyles.bodyBold,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(name, style: AppTextStyles.bodyBold),
+                            Text(date, style: AppTextStyles.label),
+                          ],
+                        ),
+                        Icon(statusIcon, color: statusColor, size: 20),
+                      ],
+                    ),
+                    const SizedBox(height: 5),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        _buildTimeInfo('In: $inTime'),
+                        _buildTimeInfo('Out: $outTime'),
+                        _buildTimeInfo('Hrs: $hrs'),
+                      ],
+                    ),
+                    if (isLate) ...[
+                      const SizedBox(height: 12),
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: AppColors.lightRed,
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            'Arrived Late',
+                            style: AppTextStyles.label.copyWith(
+                              color: AppColors.redLate,
+                              fontSize: 10,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTimeInfo(String text) => Text(
+    text,
+    style: AppTextStyles.bodyRegular.copyWith(
+      color: AppColors.primaryText.withOpacity(0.7),
+    ),
+  );
+}
